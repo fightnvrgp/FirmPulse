@@ -1,0 +1,199 @@
+name: Build and Publish Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag_name:
+        description: 'Release tag name (e.g. v1.4.0-multilingual)'
+        required: true
+        type: string
+      release_title:
+        description: 'Release title (defaults to "FirmPulse <tag_name>")'
+        required: false
+        type: string
+      draft:
+        description: 'Create as a draft release'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.event.inputs.tag_name || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Install Android SDK components (API 36 & Build Tools 36.0.0)
+        run: |
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          export ANDROID_HOME="$SDK_ROOT"
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          SDKMANAGER="$(command -v sdkmanager || find "$SDK_ROOT/cmdline-tools" -name sdkmanager -type f 2>/dev/null | head -n 1)"
+          if [ -z "$SDKMANAGER" ]; then
+            echo "::error::Android sdkmanager not found under $SDK_ROOT"
+            exit 1
+          fi
+          yes | "$SDKMANAGER" --licenses >/dev/null 2>&1 || true
+          "$SDKMANAGER" --install "platforms;android-36" "build-tools;36.0.0"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Prepare release signing keystore
+        env:
+          KEYSTORE_B64: ${{ secrets.FIRMPULSE_KEYSTORE_BASE64 }}
+          KEYSTORE_PW: ${{ secrets.FIRMPULSE_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.FIRMPULSE_KEY_ALIAS }}
+          KEY_PW: ${{ secrets.FIRMPULSE_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -z "$KEYSTORE_B64" ] || [ -z "$KEYSTORE_PW" ] || [ -z "$KEY_ALIAS" ] || [ -z "$KEY_PW" ]; then
+            echo "::error::Missing required FIRMPULSE_* signing secrets."
+            exit 1
+          fi
+          umask 077
+          printf '%s' "$KEYSTORE_B64" | tr -d '\r\n ' | base64 --decode > "$RUNNER_TEMP/firmpulse-release.p12"
+          chmod 600 "$RUNNER_TEMP/firmpulse-release.p12"
+          keytool -list -keystore "$RUNNER_TEMP/firmpulse-release.p12" -storepass "$KEYSTORE_PW" -alias "$KEY_ALIAS" >/dev/null
+
+      - name: Run core tests
+        run: bash scripts/test-core.sh
+
+      - name: Run Android tests, lint, and assemble signed release APK
+        env:
+          FIRMPULSE_KEYSTORE: ${{ runner.temp }}/firmpulse-release.p12
+          FIRMPULSE_KEYSTORE_PASSWORD: ${{ secrets.FIRMPULSE_KEYSTORE_PASSWORD }}
+          FIRMPULSE_KEY_ALIAS: ${{ secrets.FIRMPULSE_KEY_ALIAS }}
+          FIRMPULSE_KEY_PASSWORD: ${{ secrets.FIRMPULSE_KEY_PASSWORD }}
+        run: |
+          chmod +x ./gradlew
+          ./gradlew --no-daemon :app:testDebugUnitTest :app:testReleaseUnitTest :app:lintDebug :app:lintRelease :app:assembleRelease
+
+      - name: Verify signed APK and generate checksums
+        id: verify
+        env:
+          INPUT_TAG: ${{ github.event.inputs.tag_name }}
+          INPUT_TITLE: ${{ github.event.inputs.release_title }}
+        run: |
+          set -euo pipefail
+          TAG_NAME="${INPUT_TAG:-$GITHUB_REF_NAME}"
+          RELEASE_TITLE="${INPUT_TITLE:-FirmPulse ${TAG_NAME}}"
+          if [ -z "$TAG_NAME" ]; then
+            echo "::error::Could not determine release tag name."
+            exit 1
+          fi
+
+          APK_NAME="FirmPulse-${TAG_NAME}.apk"
+          SHA_NAME="${APK_NAME}.sha256"
+          OUT_DIR="$RUNNER_TEMP/release-assets"
+          mkdir -p "$OUT_DIR"
+          cp app/build/outputs/apk/release/app-release.apk "$OUT_DIR/$APK_NAME"
+
+          APKSIGNER="$ANDROID_HOME/build-tools/36.0.0/apksigner"
+          AAPT2="$ANDROID_HOME/build-tools/36.0.0/aapt2"
+
+          VERIFY_OUT=$("$APKSIGNER" verify --verbose --print-certs "$OUT_DIR/$APK_NAME")
+          echo "$VERIFY_OUT"
+
+          BADGING_OUT=$("$AAPT2" dump badging "$OUT_DIR/$APK_NAME")
+          if printf '%s\n' "$BADGING_OUT" | grep -q '^application-debuggable'; then
+            echo "::error::Release APK must not be debuggable!"
+            exit 1
+          fi
+
+          APP_ID=$(printf '%s\n' "$BADGING_OUT" | sed -n "s/^package: name='\([^']*\)'.*/\1/p")
+          VERSION_CODE=$(printf '%s\n' "$BADGING_OUT" | sed -n "s/.*versionCode='\([^']*\)'.*/\1/p")
+          VERSION_NAME=$(printf '%s\n' "$BADGING_OUT" | sed -n "s/.*versionName='\([^']*\)'.*/\1/p")
+          CERT_DN=$(printf '%s\n' "$VERIFY_OUT" | sed -n 's/^Signer #1 certificate DN: //p' | head -n 1)
+          CERT_SHA256=$(printf '%s\n' "$VERIFY_OUT" | sed -n 's/^Signer #1 certificate SHA-256 digest: //p' | head -n 1)
+          CERT_SHA1=$(printf '%s\n' "$VERIFY_OUT" | sed -n 's/^Signer #1 certificate SHA-1 digest: //p' | head -n 1)
+
+          (cd "$OUT_DIR" && sha256sum "$APK_NAME" > "$SHA_NAME")
+          APK_SHA256=$(awk '{print $1}' "$OUT_DIR/$SHA_NAME")
+          APK_SIZE=$(stat -c%s "$OUT_DIR/$APK_NAME")
+          echo "APK SHA-256: $APK_SHA256 (${APK_SIZE} bytes)"
+
+          cat > "$RUNNER_TEMP/release-notes.md" <<EOF
+          Built and signed automatically by GitHub Actions from commit \`${GITHUB_SHA}\`.
+
+          ## Highlights / 主要更新
+          - **Multilingual UI (English / 简体中文 / 한국어)**: Extracted and translated 361 strings, 2 plural sets, and 2 string arrays across the main UI, dialogs, background notifications, build details, text reports, 1080×1440 share card PNGs, and Samsung Chinese changelog tag parsing.
+          - **System Locale Auto-Init & In-App Switcher**: Initializes automatically from the system \`LocaleList\` (\`zh\` → 简体中文, \`ko\` → 한국어, fallback → English) with Android 13+ \`locales_config.xml\` support and persistent manual switching under **Settings → Appearance & Display → Language**（设置 → 外观与显示 → 语言）.
+          - **Android 9 AlertDialog Background Fix**: Added rounded bordered dialog drawables (\`bg_dialog_dark.xml\` / \`bg_dialog_light.xml\`) to fix transparent/ghosting dialog backgrounds on Android 9 devices.
+
+          ## CI Verification / 构建验证
+          - \`scripts/test-core.sh\`: passed
+          - \`:app:testDebugUnitTest\` & \`:app:testReleaseUnitTest\`: passed
+          - \`:app:lintDebug\` & \`:app:lintRelease\`: passed
+          - \`apksigner verify\`: verified (APK Signature Scheme v2, non-debuggable release build)
+
+          ## Release Identity & Checksums / 签名与校验
+          - **APK**: \`${APK_NAME}\`
+          - **APK SHA-256**: \`${APK_SHA256}\`
+          - **Application ID**: \`${APP_ID}\`
+          - **Version**: \`${VERSION_NAME}\` (versionCode \`${VERSION_CODE}\`)
+          - **Build Type**: \`release\` (non-debuggable)
+          - **Signing Certificate**: \`${CERT_DN}\`
+            - **Cert SHA-256**: \`${CERT_SHA256}\`
+            - **Cert SHA-1**: \`${CERT_SHA1}\`
+
+          ## Installation Note / 安装说明
+          - Signed with this fork's permanent release key (different from upstream \`haroon-ai1/FirmPulse\` releases and debug APKs). If migrating from an upstream or debug build, export saved devices first, uninstall the previous app, install this APK, and re-import. Future releases from this fork signed with the same key will update in place.
+          - **Known limitations**: Newest hidden test names cannot always be recovered (particularly on S-series devices); test-list entries do not prove public beta enrollment or rollout dates; glass blur requires Android 12+ (Android 9–11 use a tinted surface); Android controls background-check timing.
+          EOF
+
+          {
+            echo "tag_name=${TAG_NAME}"
+            echo "release_title=${RELEASE_TITLE}"
+            echo "apk_path=${OUT_DIR}/${APK_NAME}"
+            echo "sha_path=${OUT_DIR}/${SHA_NAME}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG_NAME: ${{ steps.verify.outputs.tag_name }}
+          RELEASE_TITLE: ${{ steps.verify.outputs.release_title }}
+          APK_PATH: ${{ steps.verify.outputs.apk_path }}
+          SHA_PATH: ${{ steps.verify.outputs.sha_path }}
+          IS_DRAFT: ${{ github.event.inputs.draft || 'false' }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG_NAME" >/dev/null 2>&1; then
+            gh release upload "$TAG_NAME" "$APK_PATH" "$SHA_PATH" --clobber
+            gh release edit "$TAG_NAME" \
+              --title "$RELEASE_TITLE" \
+              --notes-file "$RUNNER_TEMP/release-notes.md"
+          else
+            EXTRA_ARGS=()
+            if [ "$IS_DRAFT" = "true" ]; then
+              EXTRA_ARGS+=(--draft)
+            fi
+            gh release create "$TAG_NAME" "$APK_PATH" "$SHA_PATH" \
+              --target "$GITHUB_SHA" \
+              --title "$RELEASE_TITLE" \
+              --notes-file "$RUNNER_TEMP/release-notes.md" \
+              "${EXTRA_ARGS[@]}"
+          fi
+
+      - name: Clean up signing keystore
+        if: always()
+        run: rm -f "${{ runner.temp }}/firmpulse-release.p12"
